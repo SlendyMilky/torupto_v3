@@ -8,3 +8,5 @@ bot_log.txt
 *.session-journal
 .env
 .json
+/.venv
+/venv

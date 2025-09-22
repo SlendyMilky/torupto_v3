@@ -4,7 +4,8 @@ import glob
 import importlib.util
 import json
 import inspect
-from pyrogram import Client, filters
+import asyncio
+from pyrogram import Client, filters, idle
 from pyrogram.types import Message
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
@@ -92,7 +93,7 @@ def load_modules(app, scheduler):
                 else:
                     module.register(app, track_command)  # Pass only track_command
 
-def main():
+async def main():
     api_id = os.getenv('API_ID')
     api_hash = os.getenv('API_HASH')
     bot_token = os.getenv('BOT_TOKEN')
@@ -112,9 +113,19 @@ def main():
     async def start_command(client, message):
         await message.reply("Bot started successfully")
 
+    # Start the client
+    await app.start()
     logger.info("Bot started successfully")
+    
+    # Start the scheduler after the client is ready
     scheduler.start()
-    app.run()
+    
+    # Keep the client running
+    await idle()
+    
+    # Stop the scheduler and client
+    scheduler.shutdown()
+    await app.stop()
 
 if __name__ == '__main__':
-    main()
+    asyncio.run(main())

@@ -7,19 +7,26 @@ import requests
 import os
 from datetime import datetime
 
-# Configure the logger for this module
-logger = logging.getLogger('bot.api_info')
+from modules.download_runtime import DEFAULT_HTTP_TIMEOUT, run_blocking
 
-# Get the necessary environment variables
-OWNER_USER_ID = int(os.getenv("OWNER_USER_ID"))
+logger = logging.getLogger("bot.api_info")
+
 ALLDEBRID_API_KEY = os.getenv("ALLDEBRID_API_KEY")
 ALLDEBRID_AGENT = 'toruptov2'
-ALLDEBRID_URL = f"https://api.alldebrid.com/v4/user?agent={ALLDEBRID_AGENT}&apikey={ALLDEBRID_API_KEY}"
 
 async def api_info_command(client, message: Message):
     logger.info(f"Commande /api_info utilisée par {message.from_user.first_name} (ID: {message.from_user.id})")
-    
-    if message.from_user.id != OWNER_USER_ID:
+    owner_raw = os.getenv("OWNER_USER_ID")
+    if not owner_raw or not owner_raw.isdigit():
+        await message.reply("OWNER_USER_ID est manquant ou invalide dans la configuration serveur.")
+        return
+    owner_user_id = int(owner_raw)
+
+    if not ALLDEBRID_API_KEY:
+        await message.reply("ALLDEBRID_API_KEY est manquant dans la configuration serveur.")
+        return
+
+    if message.from_user.id != owner_user_id:
         await message.reply(
             "<b>🇨🇭 Refusé</b>\nVous n'êtes pas autorisé à faire cette commande. ❌ \nEn cas de problème contactez le créateur via la commande /contact. 📧\n\n"
             "<b>🇬🇧 Denied</b>\nYou are not authorized to execute this command. ❌\nIn case of any issues, please contact the owner with /contact. 📧",
@@ -29,7 +36,8 @@ async def api_info_command(client, message: Message):
         return
 
     # Make the API request to Alldebrid
-    response = requests.get(ALLDEBRID_URL)
+    alldebrid_url = f"https://api.alldebrid.com/v4/user?agent={ALLDEBRID_AGENT}&apikey={ALLDEBRID_API_KEY}"
+    response = await run_blocking(requests.get, alldebrid_url, timeout=DEFAULT_HTTP_TIMEOUT, with_semaphore=False)
     if response.status_code == 200:
         data = response.json()
         user_info = data['data']['user']

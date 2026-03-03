@@ -1,6 +1,7 @@
 pyrogram>=2.0.106
-yt-dlp>=2025.9.5
-APScheduler>=3.10.4
+yt-dlp>=2026.3.3
+APScheduler>=3.11.2
 TgCrypto>=1.2.5
-Pillow>=10.3.0
-requests>=2.31.0
+Pillow>=12.1.1
+requests>=2.32.5
+python-dotenv>=1.0.1

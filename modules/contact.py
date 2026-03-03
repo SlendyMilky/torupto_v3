@@ -6,12 +6,7 @@ import os
 from datetime import datetime
 import logging
 
-# Configure le logger pour ce module
-logger = logging.getLogger('bot.contact')
-
-# Récupère les variables d'environnement nécessaires
-OWNER_USER_ID = int(os.getenv("OWNER_USER_ID"))
-CONTACT_CHAT_ID = int(os.getenv("CONTACT_CHAT_ID"))
+logger = logging.getLogger("bot.contact")
 
 # Stockage temporaire pour les IDs de message de demande
 request_message_ids = {}
@@ -32,6 +27,12 @@ async def contact_command(client, message: Message):
 async def reply_callback(client, message: Message):
     request_message_id = request_message_ids.get(message.chat.id)
     if request_message_id and message.reply_to_message and message.reply_to_message.id == request_message_id:
+        contact_chat_id_raw = os.getenv("CONTACT_CHAT_ID")
+        if not contact_chat_id_raw or not contact_chat_id_raw.lstrip("-").isdigit():
+            await message.reply("CONTACT_CHAT_ID est manquant ou invalide côté serveur.")
+            return
+        contact_chat_id = int(contact_chat_id_raw)
+
         contact_info = (
             f"<b>📞 - Demande de contact !</b>\n"
             f"<b>ℹ️ - Telegram</b>\n"
@@ -47,7 +48,7 @@ async def reply_callback(client, message: Message):
         )
         
         await client.send_message(
-            chat_id=CONTACT_CHAT_ID,
+            chat_id=contact_chat_id,
             text=contact_info,
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup(

@@ -3,18 +3,24 @@ import time
 import logging
 from apscheduler.triggers.interval import IntervalTrigger
 
-# Configuration du logger pour ce module
-logger = logging.getLogger('bot.cleanup')
+from modules.download_runtime import get_active_job_dirs
 
-download_directory = './download'
+logger = logging.getLogger("bot.cleanup")
+
+download_directory = "./download"
 os.makedirs(download_directory, exist_ok=True)
 
 def cleanup():
-    """Supprime les fichiers / dossiers modifiés il y a plus de 30 minutes."""
+    """Supprime les fichiers / dossiers anciens sans toucher les jobs actifs."""
     now = time.time()
-    cutoff = now - (30 * 60)  # 30 minutes en secondes
-    
-    for root, dirs, files in os.walk(download_directory):
+    cutoff = now - (30 * 60)
+    active_job_dirs = {os.path.abspath(path) for path in get_active_job_dirs()}
+
+    for root, dirs, files in os.walk(download_directory, topdown=False):
+        root_abs = os.path.abspath(root)
+        if any(root_abs.startswith(active_dir) for active_dir in active_job_dirs):
+            continue
+
         for name in files:
             filepath = os.path.join(root, name)
             try:
@@ -26,8 +32,11 @@ def cleanup():
 
         for name in dirs:
             dirpath = os.path.join(root, name)
+            dirpath_abs = os.path.abspath(dirpath)
             try:
-                if os.path.getmtime(dirpath) < cutoff:
+                if dirpath_abs in active_job_dirs:
+                    continue
+                if os.path.getmtime(dirpath) < cutoff and not os.listdir(dirpath):
                     os.rmdir(dirpath)
                     logger.info(f"Supprimé: {dirpath}")
             except Exception as e:

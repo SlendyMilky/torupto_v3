@@ -5,6 +5,7 @@ import importlib.util
 import json
 import inspect
 import asyncio
+from dotenv import load_dotenv
 from pyrogram import Client, filters, idle
 from pyrogram.types import Message
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -82,18 +83,25 @@ def load_modules(app, scheduler):
     for filename in glob.glob("./modules/*.py"):
         if filename.endswith(".py"):
             module_name = os.path.basename(filename)[:-3]
-            spec = importlib.util.spec_from_file_location(module_name, filename)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
+            try:
+                spec = importlib.util.spec_from_file_location(module_name, filename)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+            except Exception as error:
+                logger.exception("Failed to load module %s: %s", module_name, error)
+                continue
             if hasattr(module, 'register'):
-                # Check if the register function has a parameter for the scheduler
-                register_spec = inspect.getfullargspec(module.register)
-                if 'scheduler' in register_spec.args:
-                    module.register(app, track_command, scheduler)  # Pass track_command and scheduler
-                else:
-                    module.register(app, track_command)  # Pass only track_command
+                try:
+                    register_spec = inspect.getfullargspec(module.register)
+                    if 'scheduler' in register_spec.args:
+                        module.register(app, track_command, scheduler)
+                    else:
+                        module.register(app, track_command)
+                except Exception as error:
+                    logger.exception("Failed to register module %s: %s", module_name, error)
 
 async def main():
+    load_dotenv()
     api_id = os.getenv('API_ID')
     api_hash = os.getenv('API_HASH')
     bot_token = os.getenv('BOT_TOKEN')
@@ -102,7 +110,11 @@ async def main():
         logger.error("Missing API_ID, API_HASH or BOT_TOKEN. Please set the corresponding environment variables.")
         return
 
-    app = Client("my_bot", api_id=api_id, api_hash=api_hash, bot_token=bot_token)
+    if not str(api_id).isdigit():
+        logger.error("API_ID must be an integer.")
+        return
+
+    app = Client("my_bot", api_id=int(api_id), api_hash=api_hash, bot_token=bot_token)
     scheduler = AsyncIOScheduler()
 
     # Load all modules dynamically

@@ -1,18 +1,21 @@
 import os
 import logging
-import asyncio
-from pyrogram import filters, Client, enums
-from pyrogram.types import Message
-from pyrogram.handlers import MessageHandler
 import yt_dlp
-from datetime import datetime
+from pyrogram import Client, enums, filters
+from pyrogram.handlers import MessageHandler
+from pyrogram.types import Message
 
-# Configuration du logger pour ce module
-logger = logging.getLogger('bot.gif_download')
+from modules.download_runtime import (
+    DownloadProgressTracker,
+    StatusAnimator,
+    classify_error,
+    job_scope,
+    retry_with_backoff,
+    run_blocking,
+)
 
-# Vérifiez et créez le répertoire de téléchargement si nécessaire
-download_directory = './download'
-os.makedirs(download_directory, exist_ok=True)
+logger = logging.getLogger("bot.gif_download")
+DOWNLOAD_TIMEOUT_SECONDS = 220
 
 async def check_gif_link(client: Client, message: Message):
     verification_message = await message.reply(
@@ -32,64 +35,55 @@ async def check_gif_link(client: Client, message: Message):
     await download_gif(client, message, link, verification_message)
 
 async def download_gif(client: Client, message: Message, link: str, status_message):
-    date = '{:%Y-%m-%d}'.format(datetime.now())
-
-    ydl_opts = {
-        'format': 'best[ext=gif]/best',
-        'outtmpl': os.path.join(download_directory, date + '_%(id)s.%(ext)s'),
-        'restrictfilenames': True,
-        'noplaylist': True,
-        'quiet': True,
-        'merge_output_format': 'gif',
-    }
-
+    user_id = message.from_user.id if message.from_user else 0
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info_dict = ydl.extract_info(link, download=True)
-            filename = ydl.prepare_filename(info_dict)
+        async with job_scope("gif", user_id=user_id, logger=logger) as job:
+            progress_tracker = DownloadProgressTracker()
+            animator = StatusAnimator(
+                update_func=lambda text: edit_or_send_message(client, status_message, text),
+                base_text="Téléchargement GIF en cours... / GIF download in progress...",
+                detail_supplier=progress_tracker.status_line,
+            )
+            ydl_opts = {
+                "format": "best[ext=gif]/best",
+                "outtmpl": os.path.join(job.job_dir, "%(id)s.%(ext)s"),
+                "restrictfilenames": True,
+                "noplaylist": True,
+                "quiet": True,
+                "merge_output_format": "gif",
+                "socket_timeout": 30,
+                "retries": 2,
+                "fragment_retries": 2,
+            }
 
-        if filename.lower().endswith('.mp4'):
-            gif_file_path = filename.rsplit('.', 1)[0] + '.mp4'
-            logger.info(f"GIF mp4 downloaded : {gif_file_path}")
-        elif filename.lower().endswith('.gif'):
-            gif_file_path = filename.rsplit('.', 1)[0] + '.gif'
-            logger.info(f"GIF downloaded: {gif_file_path}")
+            async def download_attempt():
+                return await run_blocking(
+                    _download_gif_with_ytdlp,
+                    link,
+                    ydl_opts,
+                    job.job_dir,
+                    progress_tracker.hook,
+                    timeout=DOWNLOAD_TIMEOUT_SECONDS,
+                )
 
-    except yt_dlp.DownloadError as e:
-        await cleanup_and_handle_error(client, status_message, e)
-        return
+            await animator.start()
+            try:
+                gif_file_path = await retry_with_backoff("gif_download", download_attempt, logger)
+            finally:
+                await animator.stop(final_text="🔄 - Finalisation du GIF... / Finalizing GIF...")
+            if not os.path.exists(gif_file_path):
+                raise FileNotFoundError("GIF file not found after download.")
 
-    except Exception as e:
-        logger.error(f"Unexpected error: {e}")
-        await cleanup_and_handle_error(client, status_message, e)
-        return
-
-    # Check if the GIF file actually exists before continuing
-    if not os.path.exists(gif_file_path):
-        await edit_or_send_message(client, status_message, "❌ - Fichier GIF introuvable après téléchargement. / GIF file not found after download.")
-        logger.error(f"File not found: {gif_file_path}")
-        return
-
-    await edit_or_send_message(client, status_message, "📤 - Téléversement du GIF... / Uploading GIF...")
-
-    await client.send_document(
-        chat_id=message.chat.id,
-        document=gif_file_path,
-        reply_to_message_id=message.id
-    )
-
-    os.remove(gif_file_path)
-
-    await client.delete_messages(
-        chat_id=message.chat.id,
-        message_ids=status_message.id
-    )
-
-    # Logging information
-    logger.info(
-        f"GIF téléchargé par {message.from_user.first_name} (ID: {message.from_user.id}, "
-        f"Username: {message.from_user.username}, Langue: {message.from_user.language_code})"
-    )
+            await edit_or_send_message(client, status_message, "📤 - Téléversement du GIF... / Uploading GIF...")
+            await client.send_document(
+                chat_id=message.chat.id,
+                document=gif_file_path,
+                reply_to_message_id=message.id,
+            )
+            await client.delete_messages(chat_id=message.chat.id, message_ids=status_message.id)
+            logger.info("GIF job uploaded for user=%s username=%s", user_id, message.from_user.username if message.from_user else None)
+    except Exception as error:
+        await cleanup_and_handle_error(client, status_message, error)
 
 
 async def edit_or_send_message(client, status_message, new_text):
@@ -113,12 +107,38 @@ async def edit_or_send_message(client, status_message, new_text):
         )
 
 async def cleanup_and_handle_error(client, status_message, error: Exception):
-    # Supprimer tous les fichiers dans le répertoire de téléchargement
-    for f in os.listdir(download_directory):
-        os.remove(os.path.join(download_directory, f))
+    category = classify_error(error)
+    if category in {"timeout", "transient_network"}:
+        message = "❌ - Échec réseau temporaire, réessayez dans un instant. / Temporary network failure, please retry shortly."
+    elif category == "unsupported_url":
+        message = "❌ - Lien non supporté. / Unsupported link."
+    else:
+        message = "❌ - Erreur lors du téléchargement. / Error during download."
+    await edit_or_send_message(client, status_message, message)
+    logger.error("GIF download failed (%s): %s", category, error)
 
-    await edit_or_send_message(client, status_message, "❌ - Erreur lors du téléchargement. / Error during download.")
-    logger.error(error)
+
+def _download_gif_with_ytdlp(link: str, ydl_opts: dict, job_dir: str, progress_hook=None) -> str:
+    effective_opts = dict(ydl_opts)
+    if progress_hook:
+        effective_opts["progress_hooks"] = [progress_hook]
+    with yt_dlp.YoutubeDL(effective_opts) as ydl:
+        info_dict = ydl.extract_info(link, download=True)
+        filename = ydl.prepare_filename(info_dict)
+    base, ext = os.path.splitext(filename)
+    candidates = [f"{base}.gif", f"{base}.mp4", filename]
+    for candidate in candidates:
+        if os.path.exists(candidate):
+            return candidate
+    generated_files = [
+        os.path.join(job_dir, name)
+        for name in os.listdir(job_dir)
+        if os.path.isfile(os.path.join(job_dir, name))
+    ]
+    if not generated_files:
+        raise FileNotFoundError("No GIF output file found in the job directory.")
+    generated_files.sort(key=os.path.getmtime, reverse=True)
+    return generated_files[0]
 
 def register(app, track_command):
     start_handler = MessageHandler(track_command("g")(check_gif_link), filters.command("g"))

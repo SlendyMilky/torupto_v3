@@ -1,19 +1,25 @@
-from pyrogram import filters
-from pyrogram.handlers import MessageHandler
-from pyrogram.types import Message
-from pyrogram.enums import ParseMode
-import yt_dlp
 import logging
 import os
-import asyncio
 import subprocess
+import yt_dlp
 from PIL import Image
+from pyrogram import filters
+from pyrogram.enums import ParseMode
+from pyrogram.handlers import MessageHandler
+from pyrogram.types import Message
 
-# Configuration du logger pour ce module
-logger = logging.getLogger('bot.audio_download')
+from modules.download_runtime import (
+    DownloadProgressTracker,
+    StatusAnimator,
+    classify_error,
+    job_scope,
+    retry_with_backoff,
+    run_blocking,
+)
 
-download_directory = './download'
-os.makedirs(download_directory, exist_ok=True)
+logger = logging.getLogger("bot.audio_download")
+UPLOAD_LIMIT_BYTES = 2 * 1024 * 1024 * 1024
+DOWNLOAD_TIMEOUT_SECONDS = 240
 
 async def check_link(client, message: Message):
     verification_message = await message.reply(
@@ -33,99 +39,76 @@ async def check_link(client, message: Message):
     await download_audio(client, message, link, verification_message)
 
 async def download_audio(client, message, link: str, status_message):
-    ydl_opts = {
-        'format': 'bestaudio/best',
-        'outtmpl': os.path.join(download_directory, '%(title)s.%(ext)s'),
-        'restrictfilenames': True,
-        'noplaylist': True,
-        'quiet': True,
-        'writethumbnail': True,  # Always write thumbnail to disk when available
-        'postprocessors': [{
-            'key': 'FFmpegExtractAudio',
-            'preferredcodec': 'mp3',
-            'preferredquality': '192',
-        }, {
-            'key': 'EmbedThumbnail',  # Embed written thumbnail into the final audio file
-        }, {
-            'key': 'FFmpegMetadata',
-        }],
-    }
-
+    user_id = message.from_user.id if message.from_user else 0
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(link, download=True)
+        async with job_scope("audio", user_id=user_id, logger=logger) as job:
+            progress_tracker = DownloadProgressTracker()
+            animator = StatusAnimator(
+                update_func=lambda text: edit_or_send_message(client, status_message, text),
+                base_text="Téléchargement audio en cours... / Audio download in progress...",
+                detail_supplier=progress_tracker.status_line,
+            )
+            ydl_opts = {
+                "format": "bestaudio/best",
+                "outtmpl": os.path.join(job.job_dir, "%(id)s.%(ext)s"),
+                "restrictfilenames": True,
+                "noplaylist": True,
+                "quiet": True,
+                "writethumbnail": True,
+                "socket_timeout": 30,
+                "retries": 2,
+                "fragment_retries": 2,
+                "postprocessors": [
+                    {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"},
+                    {"key": "EmbedThumbnail"},
+                    {"key": "FFmpegMetadata"},
+                ],
+            }
 
-            await edit_or_send_message(client, status_message, "🔄 - Traitement de l'audio... / Processing audio...")
+            async def download_attempt():
+                return await run_blocking(
+                    _download_audio_with_ytdlp,
+                    link,
+                    ydl_opts,
+                    job.job_dir,
+                    progress_tracker.hook,
+                    timeout=DOWNLOAD_TIMEOUT_SECONDS,
+                )
 
-            filename = ydl.prepare_filename(info)
-            base_no_ext = filename.rsplit('.', 1)[0]
-            audio_file_path = base_no_ext + '.mp3'
-    except yt_dlp.DownloadError as e:
-        await cleanup_and_handle_error(client, status_message, e)
-        return
-
-    if os.path.getsize(audio_file_path) > 2 * 1024 * 1024 * 1024:
-        os.remove(audio_file_path)
-        await edit_or_send_message(client, status_message, "❌ - Fichier trop grand. / File too big.")
-        return
-
-    # Determine thumbnail path written by yt-dlp, else create a fallback
-    possible_thumb_paths = [
-        base_no_ext + ext for ext in ('.jpg', '.png', '.webp')
-    ]
-    thumb_path = next((p for p in possible_thumb_paths if os.path.exists(p)), None)
-
-    # Create a default cover if none exists
-    if not thumb_path:
-        thumb_path = os.path.join(download_directory, 'default_cover.jpg')
-        if not os.path.exists(thumb_path):
+            await animator.start()
             try:
-                img = Image.new('RGB', (512, 512), color=(26, 26, 26))
-                img.save(thumb_path, format='JPEG', quality=85)
-            except Exception as e:
-                logger.error(f"Failed to create default cover image: {str(e)}")
+                audio_file_path, base_no_ext = await retry_with_backoff("audio_download", download_attempt, logger)
+            finally:
+                await animator.stop(final_text="🔄 - Traitement de l'audio... / Processing audio...")
 
-        # Ensure the audio has an embedded cover even when the source has none
-        try:
-            temp_output = base_no_ext + '.__cover_tmp.mp3'
-            subprocess.run([
-                'ffmpeg', '-y', '-i', audio_file_path, '-i', thumb_path,
-                '-map', '0', '-map', '1', '-c', 'copy', '-id3v2_version', '3',
-                '-metadata:s:v', 'title=Album cover', '-metadata:s:v', 'comment=Cover (front)',
-                temp_output
-            ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            os.replace(temp_output, audio_file_path)
-        except Exception as e:
-            logger.warning(f"FFmpeg cover embedding fallback failed: {str(e)}")
+            if not os.path.exists(audio_file_path):
+                raise FileNotFoundError("Audio file was not found after processing.")
+            if os.path.getsize(audio_file_path) > UPLOAD_LIMIT_BYTES:
+                raise ValueError("file too big")
 
-    await edit_or_send_message(client, status_message, "📤 - Téléversement de l'audio... / Uploading audio...")
+            possible_thumb_paths = [base_no_ext + ext for ext in (".jpg", ".png", ".webp")]
+            thumb_path = next((p for p in possible_thumb_paths if os.path.exists(p)), None)
+            if not thumb_path:
+                thumb_path = os.path.join(job.job_dir, "default_cover.jpg")
+                await run_blocking(_create_default_cover, thumb_path, timeout=20, with_semaphore=False)
+                await run_blocking(_embed_cover, audio_file_path, thumb_path, base_no_ext, timeout=60)
 
-    await client.send_audio(
-        chat_id=message.chat.id,
-        audio=audio_file_path,
-        thumb=thumb_path if os.path.exists(thumb_path) else None,
-        reply_to_message_id=message.id
-    )
-
-    os.remove(audio_file_path)
-    # Clean up written thumbnail files produced by yt-dlp
-    for p in possible_thumb_paths:
-        if os.path.exists(p):
-            try:
-                os.remove(p)
-            except Exception:
-                pass
-
-    await client.delete_messages(
-        chat_id=message.chat.id,
-        message_ids=status_message.id
-    )
-
-    # Logging information
-    logger.info(
-        f"Audio téléchargé par {message.from_user.first_name} (ID: {message.from_user.id}, "
-        f"Username: {message.from_user.username}, Langue: {message.from_user.language_code})"
-    )
+            await edit_or_send_message(client, status_message, "📤 - Téléversement de l'audio... / Uploading audio...")
+            await client.send_audio(
+                chat_id=message.chat.id,
+                audio=audio_file_path,
+                thumb=thumb_path if thumb_path and os.path.exists(thumb_path) else None,
+                reply_to_message_id=message.id,
+            )
+            await client.delete_messages(chat_id=message.chat.id, message_ids=status_message.id)
+            logger.info("Audio job uploaded for user=%s username=%s", user_id, message.from_user.username if message.from_user else None)
+    except ValueError as error:
+        if "file too big" in str(error).lower():
+            await edit_or_send_message(client, status_message, "❌ - Fichier trop grand. / File too big.")
+            return
+        await cleanup_and_handle_error(client, status_message, error)
+    except Exception as error:
+        await cleanup_and_handle_error(client, status_message, error)
 
 async def edit_or_send_message(client, status_message, new_text):
     try:
@@ -148,12 +131,76 @@ async def edit_or_send_message(client, status_message, new_text):
         )
 
 async def cleanup_and_handle_error(client, status_message, error: Exception):
-    # Supprimer tous les fichiers dans le répertoire de téléchargement
-    for f in os.listdir(download_directory):
-        os.remove(os.path.join(download_directory, f))
+    category = classify_error(error)
+    if category in {"timeout", "transient_network"}:
+        message = "❌ - Échec réseau temporaire, réessayez dans un instant. / Temporary network failure, please retry shortly."
+    elif category == "unsupported_url":
+        message = "❌ - Lien non supporté. / Unsupported link."
+    else:
+        message = "❌ - Erreur lors du téléchargement. / Error during download."
+    await edit_or_send_message(client, status_message, message)
+    logger.error("Audio download failed (%s): %s", category, error)
 
-    await edit_or_send_message(client, status_message, "❌ - Erreur lors du téléchargement. / Error during download.")
-    logger.error(error)
+
+def _download_audio_with_ytdlp(link: str, ydl_opts: dict, job_dir: str, progress_hook=None):
+    effective_opts = dict(ydl_opts)
+    if progress_hook:
+        effective_opts["progress_hooks"] = [progress_hook]
+    with yt_dlp.YoutubeDL(effective_opts) as ydl:
+        info = ydl.extract_info(link, download=True)
+        filename = ydl.prepare_filename(info)
+    base_no_ext = filename.rsplit(".", 1)[0]
+    audio_file_path = base_no_ext + ".mp3"
+    if os.path.exists(audio_file_path):
+        return audio_file_path, base_no_ext
+    generated_files = [
+        os.path.join(job_dir, name)
+        for name in os.listdir(job_dir)
+        if os.path.isfile(os.path.join(job_dir, name)) and name.lower().endswith(".mp3")
+    ]
+    if not generated_files:
+        raise FileNotFoundError("No MP3 file found in the job directory.")
+    generated_files.sort(key=os.path.getmtime, reverse=True)
+    audio_file_path = generated_files[0]
+    return audio_file_path, os.path.splitext(audio_file_path)[0]
+
+
+def _create_default_cover(thumb_path: str):
+    if os.path.exists(thumb_path):
+        return
+    img = Image.new("RGB", (512, 512), color=(26, 26, 26))
+    img.save(thumb_path, format="JPEG", quality=85)
+
+
+def _embed_cover(audio_file_path: str, thumb_path: str, base_no_ext: str):
+    temp_output = base_no_ext + ".__cover_tmp.mp3"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            audio_file_path,
+            "-i",
+            thumb_path,
+            "-map",
+            "0",
+            "-map",
+            "1",
+            "-c",
+            "copy",
+            "-id3v2_version",
+            "3",
+            "-metadata:s:v",
+            "title=Album cover",
+            "-metadata:s:v",
+            "comment=Cover (front)",
+            temp_output,
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    os.replace(temp_output, audio_file_path)
 
 def register(app, track_command):
     start_handler = MessageHandler(track_command("a")(check_link), filters.command("a"))

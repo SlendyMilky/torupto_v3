@@ -10,6 +10,8 @@ from pyrogram import Client, filters, idle
 from pyrogram.types import Message
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
+import database_mariadb
+
 # Configuration du logger
 logger = logging.getLogger('bot')
 logger.setLevel(logging.INFO)
@@ -69,11 +71,33 @@ def update_db(update: Message, command_name):
 
     save_db(db)
 
+# MariaDB si DATABASE_URL est défini, sinon le fichier JSON
+async def record_usage(message: Message, command_name):
+    url = os.getenv("DATABASE_URL")
+    if not url:
+        update_db(message, command_name)
+        return
+    user = message.from_user
+    chat = message.chat
+    group = (chat.id, chat.title, chat.members_count) if chat.type in ["group", "supergroup"] else None
+    try:
+        # Dans un thread : une base lente ne doit pas figer le bot
+        await asyncio.to_thread(
+            database_mariadb.record_command,
+            url,
+            command_name,
+            (user.id, user.username, user.first_name, user.last_name),
+            group,
+        )
+    except Exception:
+        # Ce ne sont que des statistiques : la commande doit marcher même sans la base
+        logger.exception("Failed to record command %s in MariaDB", command_name)
+
 # Decorator for updating DB
 def track_command(command_name):
     def decorator(func):
         async def wrapper(client, message):
-            update_db(message, command_name)
+            await record_usage(message, command_name)
             return await func(client, message)
         return wrapper
     return decorator
@@ -113,6 +137,10 @@ async def main():
     if not str(api_id).isdigit():
         logger.error("API_ID must be an integer.")
         return
+
+    # Une erreur arrête le bot ici : mieux vaut la voir au démarrage qu'à chaque commande
+    if os.getenv("DATABASE_URL"):
+        await asyncio.to_thread(database_mariadb.create_schema, os.environ["DATABASE_URL"])
 
     app = Client("my_bot", api_id=int(api_id), api_hash=api_hash, bot_token=bot_token)
     scheduler = AsyncIOScheduler()

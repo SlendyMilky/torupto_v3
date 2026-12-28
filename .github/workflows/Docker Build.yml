@@ -1,11 +1,48 @@
 name: Build and Push Docker Image
 
+# main publie latest et sha-<commit>. Un tag v1.2.3 publie la version 1.2.3, sans toucher à latest.
 on:
   push:
     branches: [main]
+    tags: ["v*.*.*"]
+  pull_request:
+
+permissions:
+  contents: read
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      mariadb:
+        image: mariadb:11.8
+        env:
+          MARIADB_ROOT_PASSWORD: test
+          MARIADB_DATABASE: test
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+
+      # Dans l'image publiée : une mise à jour d'Alpine ou de Python qui casse le bot se voit ici.
+      - name: Build
+        run: docker build --tag torupto:test .
+
+      # Sans jeton, le bot charge ses dépendances, signale les réglages manquants et s'arrête.
+      - name: Démarrage
+        run: docker run --rm torupto:test
+
+      - name: Tests
+        run: >-
+          docker run --rm --network host
+          -e TEST_DATABASE_URL=mysql://root:test@127.0.0.1:3306/test
+          torupto:test python3 -m unittest discover -s tests
+
   build:
+    needs: test
+    if: github.event_name == 'push'
     permissions:
       contents: read
       packages: write
@@ -13,13 +50,14 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v2
+        uses: actions/checkout@v4
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+      - name: Le tag correspond au fichier VERSION
+        if: github.ref_type == 'tag'
+        run: test "$GITHUB_REF_NAME" = "v$(tr -d '[:space:]' < VERSION)"
 
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@v1
+        uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -28,21 +66,28 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Extract Version
-        id: extract_version
-        run: |
-          VERSION=$(cat VERSION)
-          echo "VERSION=$VERSION" >> $GITHUB_ENV
-
-      - name: Convert Repository Owner to Lowercase
-        id: lowercase
-        run: |
-          REPO_OWNER=$(echo ${{ github.repository_owner }} | tr '[:upper:]' '[:lower:]')
-          echo "REPO_OWNER=$REPO_OWNER" >> $GITHUB_ENV
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/torupto
+          flavor: latest=false
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,format=long,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
 
       - name: Build and Push Docker Image to GitHub Container Registry
-        run: |
-          docker build . --tag ghcr.io/${{ env.REPO_OWNER }}/torupto:latest
-          docker tag ghcr.io/${{ env.REPO_OWNER }}/torupto:latest ghcr.io/${{ env.REPO_OWNER }}/torupto:${{ env.VERSION }}
-          docker push ghcr.io/${{ env.REPO_OWNER }}/torupto:latest
-          docker push ghcr.io/${{ env.REPO_OWNER }}/torupto:${{ env.VERSION }}
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Image publiée
+        env:
+          IMAGE: ${{ fromJSON(steps.meta.outputs.json).tags[0] }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: echo "\`$IMAGE@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"

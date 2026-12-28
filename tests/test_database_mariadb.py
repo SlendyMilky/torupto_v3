@@ -65,12 +65,12 @@ class MariaDBTests(unittest.TestCase):
 
     def test_concurrent_commands_are_all_counted(self):
         with ThreadPoolExecutor(8) as pool:
-            list(pool.map(lambda _: database_mariadb.record_command(URL, "v", LEA, (-1001805681499, "G", 3)), range(40)))
+            list(pool.map(lambda _: database_mariadb.record_command(URL, "v", LEA, (-1001234567890, "G", 3)), range(40)))
         database_mariadb.record_command(URL, "ping", LEA)
         self.assertEqual(rows("SELECT * FROM users"), (LEA,))
         self.assertEqual(rows("SELECT * FROM commands ORDER BY name"), (("ping", 1), ("v", 40)))
         self.assertEqual(rows("SELECT * FROM user_commands ORDER BY command"), ((LEA[0], "ping", 1), (LEA[0], "v", 40)))
-        self.assertEqual(rows("SELECT * FROM chat_groups"), ((-1001805681499, "G", 3),))
+        self.assertEqual(rows("SELECT * FROM chat_groups"), ((-1001234567890, "G", 3),))
 
     def test_migration(self):
         db = {
@@ -78,7 +78,7 @@ class MariaDBTests(unittest.TestCase):
                 str(LEA[0]): {"username": None, "first_name": LEA[2], "last_name": None, "command_count": {"v": 12, "ping": 1}},
                 "5": {"username": "zoe", "first_name": "Zoé", "last_name": "Z", "command_count": {}},
             },
-            "groups": {"-1001805681499": {"title": "G", "member_count": None}},
+            "groups": {"-1001234567890": {"title": "G", "member_count": None}},
             "commands": {"v": 12, "ping": 1},
         }
         expected = {"users": 2, "user_commands": 2, "chat_groups": 1, "commands": 2}

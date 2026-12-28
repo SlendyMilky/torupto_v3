@@ -1,4 +1,5 @@
-FROM alpine:latest
+# 3.23 fournit Python 3.12. À partir de 3.25, Python 3.14 empêche Pyrogram 2.0.106 de démarrer.
+FROM alpine:3.23
 
 # Configure timezone and install dependencies
 RUN apk update && \
